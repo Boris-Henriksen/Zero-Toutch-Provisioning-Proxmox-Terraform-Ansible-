@@ -67,3 +67,9 @@ fi
 
 echo "==> Færdig. Discovery-image er klar i $DISCOVERY_DIR"
 basename "$ISO_PATH" > "$DISCOVERY_DIR/source.txt"
+# Versionen (f.eks. "Ubuntu-Server 26.04 LTS ...") bruges til at finde det matchende cloud image.
+if [[ -f "$MOUNT_POINT/.disk/info" ]]; then
+    cp "$MOUNT_POINT/.disk/info" "$DISCOVERY_DIR/release.txt"
+else
+    rm -f "$DISCOVERY_DIR/release.txt"
+fi

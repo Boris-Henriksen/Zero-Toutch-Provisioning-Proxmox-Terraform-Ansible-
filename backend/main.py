@@ -1,7 +1,6 @@
 from fastapi import FastAPI, HTTPException, Response, Request
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from jinja2 import Environment, FileSystemLoader
 from pathlib import Path
 from typing import List, Optional
 import ipaddress
@@ -15,6 +14,8 @@ import time
 
 import proxmox_cluster
 import setup_assets
+import template_builder
+import terraform_runner
 from setup_assets import PROXMOX_ISO_DIR
 
 # 1. Opret FastAPI app
@@ -40,8 +41,23 @@ setup_assets.migrate_isos()
 # 4. Mount statiske routes
 app.mount("/proxmox/discovery", StaticFiles(directory=DISCOVERY_DIR), name="discovery")
 app.mount("/proxmox/extracted", StaticFiles(directory=EXTRACTED_DIR), name="extracted")
+# Proxmox-noderne henter cloud imaget herfra, når VM-templaten bygges i Step 2.
+app.mount("/proxmox/cloudimg", StaticFiles(directory=setup_assets.CLOUDIMG_DIR), name="cloudimg")
 
 dnsmasq_process = None
+
+# Tælles op ved "start forfra". Baggrundsjobs (cluster, template, installer) husker værdien ved start
+# og stopper ved næste skridt, hvis den har ændret sig - så de ikke fortsætter mod en ny session.
+reset_generation = 0
+
+
+class SessionReset(Exception):
+    pass
+
+
+def ensure_generation(generation: Optional[int]):
+    if generation is not None and generation != reset_generation:
+        raise SessionReset()
 
 
 def normalize_mac(mac: str) -> str:
@@ -120,9 +136,13 @@ SESSION_FILE = SESSION_DIR / "nodes.json"
 SECRETS_FILE = SESSION_DIR / "secrets.json"
 # Noder afbrudt af "start forfra" - ligger uden for /tmp, så det overlever en genstart af serveren.
 ABORTED_FILE = STORAGE_DIR / "aborted-nodes.json"
+# Genereret af Step 2 - indeholder IP'er og SSH-nøgler, så de slettes ved "start forfra".
+TERRAFORM_FILE = BASE_DIR / "terraform" / "main.tf"
+ANSIBLE_VARS_FILE = BASE_DIR / "ansible" / "group_vars" / "all.json"
 session_lock = threading.RLock()
 cluster_thread: Optional[threading.Thread] = None
 prepare_thread: Optional[threading.Thread] = None
+template_thread: Optional[threading.Thread] = None
 
 INSTALLED_STATES = {"installed", "ready", "clustered", "ceph_ready"}
 # Kun noder i disse tilstande må få installeren/svarfilen - alt andet (inkl. "error") booter lokal disk.
@@ -224,8 +244,9 @@ def node_for_request(session: dict, mac: str, request: Request) -> Optional[dict
     return node
 
 
-def update_node(mac: str, **fields) -> Optional[dict]:
+def update_node(mac: str, generation: Optional[int] = None, **fields) -> Optional[dict]:
     with session_lock:
+        ensure_generation(generation)
         session = load_session()
         if not session:
             return None
@@ -236,16 +257,18 @@ def update_node(mac: str, **fields) -> Optional[dict]:
         return node
 
 
-def update_session(**fields):
+def update_session(generation: Optional[int] = None, **fields):
     with session_lock:
+        ensure_generation(generation)
         session = load_session()
         if session:
             session.update(fields)
             save_session(session)
 
 
-def update_cluster(**fields):
+def update_cluster(generation: Optional[int] = None, **fields):
     with session_lock:
+        ensure_generation(generation)
         session = load_session()
         if not session:
             return
@@ -254,6 +277,20 @@ def update_cluster(**fields):
             cluster.setdefault("log", []).append(f"{time.strftime('%H:%M:%S')} {fields.pop('log')}")
             cluster["log"] = cluster["log"][-50:]
         cluster.update(fields)
+        save_session(session)
+
+
+def update_template(generation: Optional[int] = None, **fields):
+    with session_lock:
+        ensure_generation(generation)
+        session = load_session()
+        if not session:
+            return
+        template = session.setdefault("template", {})
+        if "log" in fields:
+            template.setdefault("log", []).append(f"{time.strftime('%H:%M:%S')} {fields.pop('log')}")
+            template["log"] = template["log"][-50:]
+        template.update(fields)
         save_session(session)
 
 
@@ -309,29 +346,56 @@ def prepare_proxmox_installer(iso_path: Path, version: str, answer_url: str):
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def run_prepare(iso_path: Path, version: str, answer_url: str):
+def run_prepare(iso_path: Path, version: str, answer_url: str, generation: int):
     try:
         prepare_proxmox_installer(iso_path, version, answer_url)
-        update_session(phase="installing", phase_message="Proxmox installer klar - noderne genstarter og installerer.")
+        update_session(generation, phase="installing", phase_message="Proxmox installer klar - noderne genstarter og installerer.")
+    except SessionReset:
+        pass
     except Exception as error:
-        update_session(phase="error", phase_message=f"Kunne ikke forberede Proxmox installer: {error}")
+        try:
+            update_session(generation, phase="error", phase_message=f"Kunne ikke forberede Proxmox installer: {error}")
+        except SessionReset:
+            pass
 
 
-def run_cluster_build():
+CLUSTER_ATTEMPTS = 4
+CLUSTER_RETRY_DELAY = 30
+
+
+def run_cluster_build(generation: int):
     session = load_session()
     password = load_password()
-    update_cluster(status="running", message="Opretter cluster...", log="Starter cluster-opsætning")
+    log = lambda message: update_cluster(generation, message=message, log=message)
     try:
-        proxmox_cluster.build_cluster(
-            session,
-            password,
-            log=lambda message: update_cluster(message=message, log=message),
-            set_node_status=lambda mac, status, message: update_node(mac, status=status, status_message=message),
-        )
+        update_cluster(generation, status="running", message="Opretter cluster...", log="Starter cluster-opsætning")
+        # Hvert trin tjekker hvad der allerede findes, så et nyt forsøg fortsætter hvor det forrige stoppede.
+        for attempt in range(1, CLUSTER_ATTEMPTS + 1):
+            try:
+                proxmox_cluster.build_cluster(
+                    session,
+                    password,
+                    log=log,
+                    set_node_status=lambda mac, status, message: update_node(mac, generation, status=status, status_message=message),
+                )
+                break
+            except proxmox_cluster.PermanentError:
+                raise
+            except proxmox_cluster.ProxmoxError as error:
+                if attempt == CLUSTER_ATTEMPTS:
+                    raise
+                log(f"Midlertidig fejl: {error} - prøver igen om {CLUSTER_RETRY_DELAY} sek. "
+                    f"(forsøg {attempt + 1}/{CLUSTER_ATTEMPTS})")
+                time.sleep(CLUSTER_RETRY_DELAY)
         with_ceph = any(n.get("enable_ceph") for n in session["nodes"])
-        update_cluster(status="done", message="Cluster og Ceph er klar." if with_ceph else "Cluster er klar.", log="Færdig")
+        update_cluster(generation, status="done", message="Cluster og Ceph er klar." if with_ceph else "Cluster er klar.", log="Færdig")
+    except SessionReset:
+        pass
     except Exception as error:
-        update_cluster(status="error", message=f"Fejl: {error}", log=f"Fejl: {error}")
+        try:
+            update_cluster(generation, status="error", message=f"Fejl: {error}", log=f"Fejl: {error}")
+        except SessionReset:
+            pass
 
 
 def maybe_start_cluster_build(force: bool = False):
@@ -347,7 +411,7 @@ def maybe_start_cluster_build(force: bool = False):
         if not all(node.get("status") in READY_STATES for node in session["nodes"]):
             return
         update_cluster(status="running", message="Starter...")
-        cluster_thread = threading.Thread(target=run_cluster_build, daemon=True)
+        cluster_thread = threading.Thread(target=run_cluster_build, args=(reset_generation,), daemon=True)
         cluster_thread.start()
 
 
@@ -586,7 +650,10 @@ def start_baremetal_provisioning(data: Step1Data):
         })
 
         SESSION_DIR.mkdir(parents=True, exist_ok=True)
-        save_session(session_data)
+        with session_lock:
+            if (load_session() or {}).get("terraform"):
+                raise HTTPException(status_code=409, detail="En Terraform-session findes allerede. Tilføj/fjern services i Step 2, eller brug 'Slet konfiguration og start forfra' før en ny installation.")
+            save_session(session_data)
         if not is_discovery:
             save_password(data.root_password)
 
@@ -608,7 +675,7 @@ def start_baremetal_provisioning(data: Step1Data):
 
         if not is_discovery:
             answer_url = f"http://{server_address}:8000/api/baremetal/answer"
-            prepare_thread = threading.Thread(target=run_prepare, args=(iso_path, version_name, answer_url), daemon=True)
+            prepare_thread = threading.Thread(target=run_prepare, args=(iso_path, version_name, answer_url, reset_generation), daemon=True)
             prepare_thread.start()
             return {"status": "success", "message": f"Proxmox installation startet for {len(data.nodes)} node(r). Installeren forberedes nu - noder i discovery genstarter automatisk, slukkede noder skal blot tændes."}
 
@@ -623,8 +690,18 @@ def start_baremetal_provisioning(data: Step1Data):
 @app.post("/api/baremetal/reset")
 def reset_baremetal():
     """Stop PXE/DHCP, afbryd igangværende installationer og slet al konfiguration, så man starter forfra med discovery."""
-    stop_pxe()
+    global reset_generation
+    if setup_assets.assets_busy() or (prepare_thread and prepare_thread.is_alive()):
+        raise HTTPException(status_code=409, detail="En upload/download eller klargøring af installer kører - vent til den er færdig, og prøv igen.")
     with session_lock:
+        if terraform.busy():
+            raise HTTPException(status_code=409, detail="Terraform kører. Vent til kørslen er færdig, før du starter forfra.")
+        stop_pxe()
+        try:
+            terraform.reset()
+        except terraform_runner.TerraformError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        reset_generation += 1
         session = load_session()
         if session and session.get("mode") == "install":
             aborted = load_aborted()
@@ -632,9 +709,11 @@ def reset_baremetal():
                 if node.get("status") not in READY_STATES:
                     aborted[node["mac_address"]] = {"disk": node.get("disk", ""), "hostname": node.get("hostname", "")}
             save_aborted(aborted)
-        for path in (SESSION_FILE, SECRETS_FILE, SESSION_DIR / "dnsmasq.conf"):
+        for path in (SESSION_FILE, SECRETS_FILE, SESSION_DIR / "dnsmasq.conf", SESSION_DIR / "dnsmasq.log",
+                     TERRAFORM_FILE, ANSIBLE_VARS_FILE):
             path.unlink(missing_ok=True)
-    return {"status": "reset", "message": "Al konfiguration er slettet - start forfra med Discovery."}
+        setup_assets.delete_all_assets()
+    return {"status": "reset", "message": "Alt er slettet - start forfra med at uploade ISO-filerne."}
 
 
 def load_aborted() -> dict:
@@ -848,7 +927,11 @@ def first_boot_config(mac: str):
     node = find_node(session, [mac]) if session else None
     if not node:
         raise HTTPException(status_code=404, detail="Ukendt node")
-    return {"install_ceph": bool(session.get("create_cluster") and node.get("enable_ceph"))}
+    install_ceph = bool(session.get("create_cluster") and node.get("enable_ceph"))
+    serial_by_name = {d.get("name"): d.get("serial") for d in node.get("discovered_disks", [])}
+    # Ceph-diskene slettes ved første opstart, så rester fra et tidligere cluster ikke ligner OSD'er.
+    wipe = [serial_by_name.get(name) for name in node.get("ceph_disks", []) if serial_by_name.get(name)] if install_ceph else []
+    return {"install_ceph": install_ceph, "wipe_serials": wipe}
 
 
 @app.post("/api/baremetal/first-boot-done/{mac}")
@@ -877,61 +960,161 @@ def retry_cluster():
     return {"status": "started", "message": "Cluster-opsætning startet igen."}
 
 
-# --- Step 2 Datamodeller & Endpoints (Med SSH Keys support) ---
-class VMInput(BaseModel):
-    key: str
-    name: str
-    node: str
-    cores: int
-    sockets: int = 1
-    memory: int
-    disk: int
+# --- Step 2: VM-template (golden image) ---
+def template_readiness(session: Optional[dict]) -> tuple[bool, str]:
+    if not session or session.get("mode") != "install":
+        return False, "Installér Proxmox-noderne i Step 1 først."
+    if not all(n.get("status") in READY_STATES for n in session.get("nodes", [])):
+        return False, "Venter på at alle noder er installeret og klar."
+    if session.get("create_cluster") and session.get("cluster", {}).get("status") != "done":
+        return False, "Venter på at cluster/Ceph-opsætningen er færdig."
+    if not load_password():
+        return False, "Root password mangler - start installationen fra Step 1."
+    version = setup_assets.ubuntu_version()
+    image = setup_assets.cloudimg_path(version)
+    if not image or not image.exists():
+        return False, "Ubuntu cloud image er ikke hentet endnu - se 'Setup / ISO-filer'."
+    return True, ""
 
-class RequestData(BaseModel):
-    proxmox_api_ip: str
-    subnet_prefix: str
-    start_ip: int = 101
-    ssh_keys: List[str] = []
-    vms: list[VMInput]
+
+def run_template_build(session: dict, password: str, version: str, generation: int):
+    image = setup_assets.cloudimg_path(version)
+    try:
+        result = template_builder.build_template(
+            session, password, image.name, f"{server_url(session)}/proxmox/cloudimg/{image.name}",
+            setup_assets.cloudimg_sha256(image), version, log=lambda m: update_template(generation, message=m, log=m),
+        )
+        update_template(generation, status="done", **result, message=f"Template '{result['name']}' er klar.")
+    except SessionReset:
+        pass
+    except Exception as error:
+        try:
+            update_template(generation, status="error", message=f"Fejl: {error}", log=f"Fejl: {error}")
+        except SessionReset:
+            pass
+
+
+@app.get("/api/template/status")
+def template_status():
+    session = load_session()
+    ready, reason = template_readiness(session)
+    version = setup_assets.ubuntu_version()
+    nodes = (session or {}).get("nodes") or []
+    template = (session or {}).get("template", {})
+    if template.get("status") == "done" and not template.get("storage"):
+        node = next((n for n in nodes if n["hostname"] == template.get("node")), None)
+        if not node or not template.get("vmid") or not load_password():
+            raise HTTPException(status_code=502, detail="Kan ikke finde placeringen for den eksisterende template.")
+        try:
+            api = proxmox_cluster.ProxmoxAPI(node["ip"], load_password())
+            api.login()
+            storage = template_builder.template_disk_storage(api, node["hostname"], template["vmid"])
+        except proxmox_cluster.ProxmoxError as error:
+            raise HTTPException(status_code=502, detail=str(error)) from error
+        template = {**template, "storage": storage}
+    plan = {
+        "name": template_builder.template_name(version) if version else "",
+        "vmid": template_builder.PREFERRED_VMID,
+        "node": nodes[0]["hostname"] if nodes else "",
+        "storage": (session or {}).get("ceph_pool") if (session or {}).get("create_cluster") else "local-lvm",
+        "bridge": "vmbr0",
+        "version": version,
+    }
+    return {"ready": ready, "reason": reason, "plan": plan, "template": template}
+
+
+@app.get("/api/template/locations")
+def template_locations():
+    session = load_session()
+    ready, reason = template_readiness(session)
+    if not ready:
+        raise HTTPException(status_code=400, detail=reason)
+    try:
+        return {"locations": template_builder.template_locations(session, load_password())}
+    except proxmox_cluster.ProxmoxError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+class TemplateTarget(BaseModel):
+    node: str
+    storage: str
+
+
+@app.post("/api/template/build")
+def start_template_build(target: Optional[TemplateTarget] = None):
+    global template_thread
+    with session_lock:
+        session = load_session()
+        ready, reason = template_readiness(session)
+        if not ready:
+            raise HTTPException(status_code=400, detail=reason)
+        if template_thread and template_thread.is_alive():
+            raise HTTPException(status_code=409, detail="Templaten er allerede ved at blive bygget.")
+        if session.get("template", {}).get("status") == "done":
+            raise HTTPException(status_code=409, detail="Templaten findes allerede - placeringen kan ikke ændres.")
+        node = next((n for n in session["nodes"] if n["hostname"] == target.node), None) if target else session["nodes"][0]
+        if not node:
+            raise HTTPException(status_code=400, detail="Den valgte node findes ikke i denne installation.")
+        selected = {"node": node["hostname"]}
+        if target:
+            if not target.storage:
+                raise HTTPException(status_code=400, detail="Vælg storage til templaten.")
+            selected["storage"] = target.storage
+        session["template"] = selected
+        try:
+            api = proxmox_cluster.ProxmoxAPI(node["ip"], load_password())
+            api.login()
+            storage = template_builder.choose_storage(api, node["hostname"], session)
+        except proxmox_cluster.ProxmoxError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        session["template"] = {**selected, "storage": storage, "status": "running", "message": "Starter...", "log": []}
+        save_session(session)
+        generation = reset_generation
+        template_thread = threading.Thread(
+            target=run_template_build, args=(session, load_password(), setup_assets.ubuntu_version(), generation),
+            daemon=True
+        )
+        template_thread.start()
+    return {"status": "started"}
+
+
+# --- Step 2: Terraform preview, plan og godkendelse ---
+terraform = terraform_runner.TerraformManager(
+    BASE_DIR, load_session, save_session, load_password, session_lock,
+)
+
+
+@app.get("/api/terraform/options")
+def terraform_options():
+    try:
+        return terraform_runner.discover_options(load_session(), load_password())
+    except (terraform_runner.TerraformError, proxmox_cluster.ProxmoxError, ValueError, KeyError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.get("/api/terraform/status")
+def terraform_status():
+    return terraform.status()
+
 
 @app.post("/api/generate")
-def generate_config(data: RequestData):
+def generate_config(data: terraform_runner.ConfigurationInput):
     try:
-        prepared_vms = []
-        current_ip_host = data.start_ip
+        return terraform.generate(data)
+    except terraform_runner.DuplicateVMName as error:
+        raise HTTPException(status_code=409, detail={"code": "duplicate_vm_name", "name": error.name,
+                                                     "message": str(error)}) from error
+    except (terraform_runner.TerraformError, proxmox_cluster.ProxmoxError, ValueError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
-        for vm in data.vms:
-            vm_dict = vm.model_dump()
-            vm_dict["ip_host"] = str(current_ip_host)
-            vm_dict["full_ip"] = f"{data.subnet_prefix}.{current_ip_host}"
-            prepared_vms.append(vm_dict)
-            current_ip_host += 1
 
-        env = Environment(loader=FileSystemLoader("backend/templates"))
-        template = env.get_template("cluster.tf.j2")
-        rendered_tf = template.render(
-            proxmox_api_ip=data.proxmox_api_ip,
-            vms=prepared_vms,
-            subnet_prefix=data.subnet_prefix,
-            ssh_keys=data.ssh_keys
-        )
-
-        os.makedirs("terraform", exist_ok=True)
-        os.makedirs("ansible/group_vars", exist_ok=True)
-
-        with open("terraform/main.tf", "w") as f:
-            f.write(rendered_tf)
-
-        with open("ansible/group_vars/all.json", "w") as f:
-            json.dump({
-                "proxmox_api_ip": data.proxmox_api_ip,
-                "subnet_prefix": data.subnet_prefix,
-                "ssh_keys": data.ssh_keys,
-                "vms": prepared_vms
-            }, f, indent=2)
-
-        return {"status": "success", "count": len(prepared_vms)}
-
-    except Exception as e:
-        print(f"Fejl under generering: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+@app.post("/api/terraform/apply")
+def apply_terraform(data: terraform_runner.ApprovalInput):
+    try:
+        terraform.approve(data)
+    except terraform_runner.DuplicateVMName as error:
+        raise HTTPException(status_code=409, detail={"code": "duplicate_vm_name", "name": error.name,
+                                                     "message": str(error)}) from error
+    except (terraform_runner.TerraformError, proxmox_cluster.ProxmoxError, OSError) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"status": "applying"}

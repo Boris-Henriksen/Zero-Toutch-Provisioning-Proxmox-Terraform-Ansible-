@@ -1,5 +1,6 @@
 """Setup-siden: hent Proxmox- og Ubuntu-ISO'er via upload eller download-link,
 læg dem i de rigtige mapper og forbered discovery-imaget automatisk."""
+import hashlib
 import re
 import shutil
 import subprocess
@@ -21,8 +22,13 @@ ISO_DIR = STORAGE_DIR / "isos"
 PROXMOX_ISO_DIR = ISO_DIR / "proxmox"
 UBUNTU_ISO_DIR = ISO_DIR / "ubuntu"
 DISCOVERY_DIR = STORAGE_DIR / "discovery"
+EXTRACTED_DIR = STORAGE_DIR / "extracted"
 DISCOVERY_ISO = DISCOVERY_DIR / "ubuntu-live.iso"
 DISCOVERY_SOURCE = DISCOVERY_DIR / "source.txt"
+DISCOVERY_RELEASE = DISCOVERY_DIR / "release.txt"
+# Ubuntu cloud image (golden image til VM-templaten i Step 2), hentes automatisk ud fra Ubuntu-versionen.
+CLOUDIMG_DIR = STORAGE_DIR / "cloudimg"
+CLOUDIMG_BASE = "https://cloud-images.ubuntu.com/releases"
 PREPARE_SCRIPT = BASE_DIR / "scripts" / "prepare-discovery-image.sh"
 
 TARGET_DIRS = {"proxmox": PROXMOX_ISO_DIR, "ubuntu": UBUNTU_ISO_DIR}
@@ -37,7 +43,7 @@ jobs_lock = threading.Lock()
 
 def migrate_isos():
     """Opret undermapperne og flyt ISO'er der ligger direkte i storage/isos (gammelt layout)."""
-    for directory in TARGET_DIRS.values():
+    for directory in (*TARGET_DIRS.values(), CLOUDIMG_DIR):
         directory.mkdir(parents=True, exist_ok=True)
     for iso in ISO_DIR.glob("*.iso"):
         name = iso.name.lower()
@@ -48,6 +54,34 @@ def migrate_isos():
 
 def discovery_ready() -> bool:
     return all((DISCOVERY_DIR / name).exists() for name in ("vmlinuz", "initrd", DISCOVERY_ISO.name))
+
+
+# Filer i repoet (git) eller lagt der af install.sh - de er en del af portalen og slettes aldrig.
+KEEP_FILES = {".gitkeep", "discovery-script.sh"}
+
+
+def assets_busy() -> bool:
+    with jobs_lock:
+        return any(j["stage"] in ACTIVE_STAGES for j in jobs.values())
+
+
+def delete_all_assets() -> list:
+    """Sletter alt hentet/genereret fra setup-siden: ISO'er, discovery-image, cloud image og forberedte installere."""
+    removed = []
+    for directory in (PROXMOX_ISO_DIR, UBUNTU_ISO_DIR, CLOUDIMG_DIR, DISCOVERY_DIR, EXTRACTED_DIR):
+        if not directory.is_dir():
+            continue
+        for path in directory.iterdir():
+            if path.name in KEEP_FILES:
+                continue
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+            removed.append(str(path.relative_to(STORAGE_DIR)))
+    with jobs_lock:
+        jobs.clear()
+    return removed
 
 
 def discovery_source() -> str:
@@ -144,6 +178,7 @@ def finalize(job: dict, part: Path, final: Path):
             update_job(job, stage="preparing", message="Udpakker kernel/initrd og klargør discovery-image...")
             prepare_discovery(final)
             update_job(job, stage="done", message=f"{final.name} er klar som discovery-image.")
+            start_cloudimg()
         else:
             update_job(job, stage="done", message=f"{final.name} er klar og kan vælges i portalen.")
     except Exception as error:
@@ -202,12 +237,23 @@ def setup_status():
     with jobs_lock:
         job_list = [{k: v for k, v in j.items() if not k.startswith("_")}
                     for j in sorted(jobs.values(), key=lambda j: j["started"], reverse=True)]
+    version = ubuntu_version()
+    image = cloudimg_path(version)
+    # Ældre opsætning (eller genstart af backend) uden cloud image: hent det automatisk én gang.
+    if image and not image.exists() and not any(j["kind"] == "cloudimg" for j in job_list):
+        start_cloudimg()
+        with jobs_lock:
+            job_list = [{k: v for k, v in j.items() if not k.startswith("_")}
+                        for j in sorted(jobs.values(), key=lambda j: j["started"], reverse=True)]
     return {
         "proxmox_isos": proxmox,
         "ubuntu_isos": ubuntu,
         "discovery_ready": discovery_ready(),
         "discovery_source": discovery_source(),
         "ready": bool(proxmox) and discovery_ready(),
+        "ubuntu_version": version,
+        "cloud_image": image.name if image and image.exists() else "",
+        "cloud_image_expected": image.name if image else "",
         "jobs": job_list,
     }
 
@@ -253,3 +299,89 @@ async def upload_file(kind: str, request: Request, filename: str):
     # Tjek og klargøring kan tage minutter - kør i baggrunden og lad siden polle status.
     threading.Thread(target=finalize, args=(job, part, final), daemon=True).start()
     return {"job_id": job["id"]}
+
+
+# --- Ubuntu cloud image (golden image til Step 2) ---
+
+def ubuntu_version() -> str:
+    """Ubuntu-versionen (f.eks. '26.04') for det aktive discovery-image."""
+    if not discovery_ready():
+        return ""
+    release = DISCOVERY_RELEASE.read_text(errors="replace") if DISCOVERY_RELEASE.exists() else ""
+    for text in (release, discovery_source()):
+        match = re.search(r"(?<![\d.])(\d{2}\.\d{2})(?:\.\d+)?(?!\d)", text)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def cloudimg_name(version: str) -> str:
+    return f"ubuntu-{version}-server-cloudimg-amd64.img"
+
+
+def cloudimg_path(version: str) -> Optional[Path]:
+    return CLOUDIMG_DIR / cloudimg_name(version) if version else None
+
+
+def cloudimg_sha256(image: Path) -> str:
+    sidecar = image.with_suffix(".sha256")
+    return sidecar.read_text().strip() if sidecar.exists() else ""
+
+
+def start_cloudimg() -> Optional[str]:
+    version = ubuntu_version()
+    image = cloudimg_path(version)
+    if not image or image.exists():
+        return None
+    try:
+        job = new_job("cloudimg", image.name, "download")
+    except HTTPException:
+        return None  # kører allerede
+    threading.Thread(target=run_cloudimg_download, args=(job, version), daemon=True).start()
+    return job["id"]
+
+
+def run_cloudimg_download(job: dict, version: str):
+    name = cloudimg_name(version)
+    base = f"{CLOUDIMG_BASE}/{version}/release"
+    final = CLOUDIMG_DIR / name
+    part = CLOUDIMG_DIR / f".{name}.part"
+    try:
+        update_job(job, message=f"Finder cloud image til Ubuntu {version}...")
+        try:
+            with urllib.request.urlopen(f"{base}/SHA256SUMS", timeout=60) as resp:
+                sums = resp.read().decode(errors="replace")
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(f"Ubuntu {version} har intet udgivet cloud image ({base}: HTTP {error.code}).") from None
+        expected = next((line.split()[0] for line in sums.splitlines()
+                         if line.split() and line.split()[-1].lstrip("*") == name), "")
+        if not expected:
+            raise RuntimeError(f"{name} findes ikke i Ubuntus SHA256SUMS for {version}.")
+        digest = hashlib.sha256()
+        with urllib.request.urlopen(f"{base}/{name}", timeout=60) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            check_space(CLOUDIMG_DIR, total)
+            update_job(job, total=total, message="Henter...")
+            with open(part, "wb") as out:
+                while chunk := resp.read(CHUNK):
+                    out.write(chunk)
+                    digest.update(chunk)
+                    add_progress(job, len(chunk))
+        update_job(job, stage="verifying", message="Tjekker SHA256...")
+        if digest.hexdigest() != expected:
+            raise RuntimeError("SHA256 passer ikke - filen blev beskadiget under download. Prøv igen.")
+        part.replace(final)
+        final.chmod(0o644)
+        final.with_suffix(".sha256").write_text(expected)
+        update_job(job, stage="done", message=f"{name} er klar til VM-templaten i Step 2.")
+    except Exception as error:
+        part.unlink(missing_ok=True)
+        message = error.reason if isinstance(error, urllib.error.URLError) and not isinstance(error, urllib.error.HTTPError) else error
+        update_job(job, stage="error", message=f"Cloud image: {message}")
+
+
+@router.post("/api/setup/cloudimg")
+def retry_cloudimg():
+    if not ubuntu_version():
+        raise HTTPException(status_code=400, detail="Ubuntu-versionen er ukendt - upload Ubuntu live ISO'en først.")
+    return {"job_id": start_cloudimg()}

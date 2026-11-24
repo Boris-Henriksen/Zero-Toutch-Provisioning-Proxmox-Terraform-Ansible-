@@ -1,5 +1,6 @@
 import { createCombobox, KEYBOARD_OPTIONS, COUNTRY_OPTIONS, TIMEZONE_OPTIONS } from './combobox.js';
 import { initSetup } from './setup.js';
+import { initTerraform } from './terraform.js';
 
 const availableVMs = [
   { id: "zabbix", name: "Zabbix" },
@@ -18,6 +19,29 @@ const availableVMs = [
 document.querySelector('#app').innerHTML = `
   <style>
     @keyframes node-progress-stripes { from { background-position: 16px 0; } to { background-position: 0 0; } }
+    .tf-switch-label { display: inline-flex; align-items: center; gap: 0.6rem; cursor: pointer; }
+    .tf-switch {
+      appearance: none; -webkit-appearance: none; position: relative; flex: none;
+      width: 46px; height: 26px; margin: 0; border: 0; border-radius: 13px;
+      background: #767676; cursor: pointer; transition: background-color 0.2s;
+    }
+    .tf-switch::before {
+      content: ''; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px;
+      border-radius: 50%; background: white; transition: transform 0.2s;
+    }
+    .tf-switch:checked { background: #188548; }
+    .tf-switch:checked::before { transform: translateX(20px); }
+    .tf-switch:focus-visible { outline: 3px solid #005fcc; outline-offset: 3px; }
+    .tf-switch:disabled { opacity: 0.5; cursor: not-allowed; }
+    .tf-error { color: #a71d2a; background: #fff1f2; border: 1px solid #d88b94;
+      border-radius: 6px; padding: 0.75rem; }
+    @media (forced-colors: active) {
+      .tf-switch { appearance: auto; -webkit-appearance: auto; }
+      .tf-switch::before { display: none; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .tf-switch, .tf-switch::before { transition: none; }
+    }
   </style>
   <div id="setup-page" style="display: none;"></div>
   <div id="portal-page" style="display: none; max-width: 950px; margin: 2rem auto; font-family: sans-serif;">
@@ -170,60 +194,143 @@ document.querySelector('#app').innerHTML = `
     <div id="section-step2" style="display: none; border: 1px solid #ccc; padding: 1.5rem; border-radius: 6px;">
       <h3>Step 2: Vælg og konfigurer VM'er</h3>
 
-      <div style="margin-bottom: 1.5rem; display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
-        <div>
-          <label><b>Proxmox Host IP / API:</b></label><br>
-          <input type="text" id="proxmox-ip" placeholder="f.eks. 10.20.10.10" style="padding: 6px; width: 90%;">
-        </div>
-        <div>
-          <label><b>Subnet Prefix:</b></label><br>
-          <input type="text" id="subnet-prefix" value="10.20.10" style="padding: 6px; width: 90%;">
-        </div>
-        <div>
-          <label><b>Start IP Host-tal:</b></label><br>
-          <input type="number" id="start-ip" value="101" style="padding: 6px; width: 90%;">
+      <div id="tpl-box" style="margin-bottom: 1.5rem; padding: 1rem; border: 1px solid #b8daff; border-radius: 6px; background: #f5f9fd;">
+        <h4 style="margin: 0 0 0.3rem 0;">Golden image: Ubuntu cloud-init template</h4>
+        <p style="font-size: 13px; color: #555; margin: 0 0 0.6rem 0;">
+          Alle VM'er klones fra denne template. Den indeholder kun Ubuntu cloud imaget og et cloud-init-drev -
+          bruger, SSH-nøgler, IP, CPU, RAM og disk sættes pr. VM nedenfor.
+        </p>
+        <label for="tpl-location" style="font-size: 13px;">Template-placering:</label>
+        <select id="tpl-location" disabled style="margin: 0 0 0.6rem 0.4rem; padding: 5px;">
+          <option value="">Henter template-status...</option>
+        </select>
+        <p style="font-size: 12px; color: #555; margin: 0 0 0.6rem 0;">
+          Lokal storage tilhører den valgte node. Delt storage (f.eks. Ceph) kan bruges på tværs af clusteret.
+          Placeringen låses, når templaten er bygget.
+        </p>
+        <div id="tpl-plan" style="font-size: 13px; margin-bottom: 0.6rem;"></div>
+        <button id="btn-build-template" disabled style="padding: 8px 16px; background: #007bff; color: white; border: none; cursor: not-allowed; opacity: 0.5; font-weight: bold;">
+          Henter status...
+        </button>
+        <span id="tpl-reason" style="font-size: 13px; color: #856404; margin-left: 8px;"></span>
+        <div id="tpl-progress" style="display: none; margin-top: 0.8rem;">
+          <div style="height: 16px; background: #fff; border: 1px solid #cfd8e3; border-radius: 8px; overflow: hidden;">
+            <div id="tpl-bar" style="height: 100%; width: 0%; transition: width 0.6s ease; background-size: 16px 16px;"></div>
+          </div>
+          <div id="tpl-text" style="font-size: 12px; color: #444; margin-top: 3px;"></div>
+          <details style="margin-top: 4px;">
+            <summary style="cursor: pointer; font-size: 12px;">Vis log</summary>
+            <pre id="tpl-log" style="font-size: 11px; white-space: pre-wrap; max-height: 200px; overflow: auto; margin: 4px 0 0 0;"></pre>
+          </details>
         </div>
       </div>
 
-      <div style="margin-bottom: 1.5rem;">
-        <label><b>Public SSH Keys (Indsæt én eller flere offentlige nøgler, én pr. linje):</b></label><br>
-        <textarea id="ssh-keys" rows="3" style="width: 98%; padding: 6px; font-family: monospace; font-size: 12px;" placeholder="ssh-rsa AAAAB3NzaC1yc2E... user@host"></textarea>
+      <h4>Services via Terraform</h4>
+      <p>Markér de services, der skal eksistere. Fjern markeringen eller rækken for at planlægge
+        sletning af en tidligere oprettet VM. Ingen VM'er ændres før godkendelse af planen.</p>
+      <p id="tf-network" style="font-size: 13px;">Netværk og API hentes fra Step 1.</p>
+      <button id="tf-refresh-options" type="button">Opdatér node-/storagevalg</button>
+      <p id="tf-options-error" style="color: #b02a37;"></p>
+      <fieldset id="tf-config" disabled style="border: 0; padding: 0;">
+      <div style="margin: 1rem 0;">
+        <label class="tf-switch-label"><input id="tf-parallel" class="tf-switch" type="checkbox" role="switch" aria-describedby="tf-parallel-description">
+          Udfør alle VM-ændringer parallelt</label>
+        <p id="tf-parallel-description" style="font-size: 13px;">
+          Slået fra: én VM ad gangen - kan tage længere tid, men belaster netværk og storage mindre.
+          Slået til: uafhængige VM-ændringer udføres samtidig - kan være hurtigere, men belaster
+          netværk og storage mere. Valget gælder også sletninger.
+        </p>
       </div>
-
+      <div id="tf-distribute-controls" hidden>
+        <label class="tf-switch-label"><input id="tf-distribute" class="tf-switch" type="checkbox" role="switch" aria-describedby="tf-distribute-description">
+          Fordel valgte VM'er ligeligt på noder</label>
+        <p id="tf-distribute-description" style="font-size: 13px;">
+          Slået til: markerede VM'er fordeles automatisk efter antal, ikke CPU/RAM-belastning.
+          Slået fra: vælg en node for hver markeret VM. Storage og bro bevares, hvor det er muligt.
+        </p>
+        <p id="tf-distribute-error" role="status" style="color: #b02a37;"></p>
+      </div>
+      <div style="display: flex; gap: 1rem; margin: 1rem 0;">
+        <label>Start-IP (automatisk tildeling): <input id="start-ip" placeholder="Hentes fra Step 1"></label>
+        <label>SSH-bruger: <input id="vm-username" value="ubuntu"></label>
+      </div>
+      <div style="margin-bottom: 1rem;">
+        <label><input id="tf-portal-ssh-key" type="checkbox" checked>
+          Giv portalserveren SSH-adgang til VM'erne (anbefalet)</label>
+        <p style="font-size: 13px;">
+          Opretter og genbruger en SSH-nøgle til senere Ansible-kørsler. Den private nøgle bliver
+          på portalserveren; kun den offentlige nøgle sættes på VM'ernes valgte SSH-bruger ved oprettelse.
+          Nøglen oprettes, når du genererer planen. Ansible køres ikke i dette trin.
+        </p>
+        <label for="ssh-keys"><b>Dine egne offentlige SSH-nøgler (valgfrit ved portaladgang, én pr. linje):</b></label><br>
+        <textarea id="ssh-keys" rows="3" style="width: 98%; padding: 6px; box-sizing: border-box; resize: none; overflow: hidden; font-family: monospace; font-size: 12px; line-height: 20px;" placeholder="ssh-ed25519 AAAA... user@host"></textarea>
+      </div>
+      <h4>Forberedte service-VM'er</h4>
+      <p style="font-size: 13px;">
+        Disse foruddefinerede services er mål for den senere Ansible-konfiguration og integration
+        med hinanden. I dette trin oprettes kun VM'erne; Ansible køres ikke endnu.
+      </p>
+      <div style="overflow-x: auto;">
       <table style="width: 100%; border-collapse: collapse; margin-bottom: 1.5rem;" border="1" cellpadding="6">
         <thead>
           <tr style="background: #f4f4f4;">
             <th>Aktiv</th>
             <th>Navn</th>
             <th>Node</th>
+            <th>Storage</th>
+            <th>Netværksbro</th>
+            <th>IP</th>
             <th>Cores</th>
             <th>RAM (MB)</th>
             <th>Disk (GB)</th>
           </tr>
         </thead>
-        <tbody>
-          ${availableVMs.map(vm => `
-            <tr id="row-${vm.id}">
-              <td align="center"><input type="checkbox" class="vm-toggle" data-id="${vm.id}"></td>
-              <td><input type="text" value="${vm.name}" class="vm-name" readonly style="width: 150px; background-color: #e9ecef; border: 1px solid #ced4da; cursor: not-allowed;"></td>
-              <td>
-                <select class="vm-node">
-                  <option value="proxmox-node1">proxmox-node1</option>
-                  <option value="proxmox-node2">proxmox-node2</option>
-                  <option value="proxmox-node3">proxmox-node3</option>
-                </select>
-              </td>
-              <td><input type="number" value="2" class="vm-cores" style="width: 50px;"></td>
-              <td><input type="number" value="2048" class="vm-ram" style="width: 70px;"></td>
-              <td><input type="number" value="20" class="vm-disk" style="width: 50px;"></td>
-            </tr>
-          `).join('')}
-        </tbody>
+        <tbody id="tf-services"></tbody>
       </table>
-
-      <button id="submit-btn" style="padding: 10px 20px; background: #28a745; color: white; border: none; cursor: pointer; font-size: 16px;">
-        Generér Terraform & Ansible Konfiguration
+      </div>
+      <h4>Ekstra VM'er (uden applikations-playbook)</h4>
+      <p style="font-size: 13px;">
+        Ekstra VM'er oprettes med Ubuntu og cloud-init. Du installerer og konfigurerer selv
+        deres særlige applikation; de har ingen tilknyttet Ansible-playbook til applikationen.
+        Fælles IPAM-registrering og SNMP/Zabbix-konfiguration kan tilføjes i et senere trin,
+        men er ikke implementeret her endnu.
+      </p>
+      <button id="tf-add-service" type="button">Tilføj ekstra VM</button>
+      <div style="overflow-x: auto; margin-top: 0.6rem;">
+        <table style="width: 100%; border-collapse: collapse;" border="1" cellpadding="6">
+          <thead>
+            <tr style="background: #f4f4f4;">
+              <th>Aktiv</th><th>Navn</th><th>Node</th><th>Storage</th><th>Netværksbro</th>
+              <th>IP</th><th>Cores</th><th>RAM (MB)</th><th>Disk (GB)</th><th></th>
+            </tr>
+          </thead>
+          <tbody id="tf-extra-vms"></tbody>
+        </table>
+      </div>
+      </fieldset>
+      <p id="tf-node-reason" role="status" style="font-size: 13px; color: #856404;"></p>
+      <button id="submit-btn" disabled style="margin-top: 1rem; padding: 10px 20px;">
+        Generér Terraform-kode og plan
       </button>
+      <div id="tf-progress" hidden style="margin-top: 0.8rem;">
+        <label for="tf-progress-bar" id="tf-progress-label"></label><br>
+        <progress id="tf-progress-bar" value="0" max="1" style="width: 100%;"></progress>
+        <p style="font-size: 12px;">Viser oprettelser afsluttet af Terraform, ikke færdig installation af tjenester.</p>
+      </div>
+      <div id="tf-status" role="status" style="white-space: pre-wrap; overflow-wrap: anywhere;"></div>
+      <div id="tf-preview" hidden>
+        <h4>Terraform-filer (kun de markerede services)</h4>
+        <div id="tf-files"></div>
+        <h4>Planlagte ændringer</h4>
+        <ul id="tf-changes"></ul>
+        <p id="tf-dirty" hidden style="color: #856404;">Valgene er ændret. Generér en ny plan før godkendelse.</p>
+        <label id="tf-delete-warning" hidden style="color: #b02a37;">
+          <input id="tf-confirm-delete" type="checkbox"> Jeg godkender, at de viste VM'er og deres diske slettes/erstattes.
+        </label>
+        <button id="tf-approve" disabled style="padding: 10px 20px;">Godkend og opret / opdater VM'er</button>
+        <pre id="tf-results" style="white-space: pre-wrap;"></pre>
+        <details><summary>Terraform-log</summary><pre id="tf-log" style="white-space: pre-wrap; max-height: 350px; overflow: auto;"></pre></details>
+      </div>
     </div>
   </div>
 `;
@@ -280,6 +387,13 @@ btn2.addEventListener('click', () => { showStep(2); saveState(); });
 // --- Gem/gendan formular i browserens localStorage (root password gemmes bevidst ikke) ---
 const STATE_KEY = 'portal-form-state-v1';
 let restoring = false;
+const vmProvisioning = initTerraform({
+  presets: availableVMs,
+  getSavedState: () => loadState()?.step2,
+  saveState: () => saveState(),
+  isVisible: () => activeStep === 2 && document.getElementById('portal-page').style.display !== 'none',
+});
+btn2.addEventListener('click', () => vmProvisioning.refresh());
 
 function loadState() {
   try {
@@ -308,18 +422,6 @@ function collectNodeStates() {
 }
 
 function collectState() {
-  const vms = {};
-  document.querySelectorAll('.vm-toggle').forEach(cb => {
-    const row = cb.closest('tr');
-    vms[cb.getAttribute('data-id')] = {
-      active: cb.checked,
-      node: row.querySelector('.vm-node').value,
-      cores: row.querySelector('.vm-cores').value,
-      ram: row.querySelector('.vm-ram').value,
-      disk: row.querySelector('.vm-disk').value
-    };
-  });
-
   return {
     activeStep,
     general: {
@@ -345,13 +447,7 @@ function collectState() {
     },
     nodeCount: document.getElementById('bm-node-count').value,
     nodes: collectNodeStates(),
-    step2: {
-      proxmoxIp: document.getElementById('proxmox-ip').value,
-      subnetPrefix: document.getElementById('subnet-prefix').value,
-      startIp: document.getElementById('start-ip').value,
-      sshKeys: document.getElementById('ssh-keys').value,
-      vms
-    }
+    step2: vmProvisioning.collectState()
   };
 }
 
@@ -363,6 +459,14 @@ function saveState() {
     // localStorage utilgængelig (f.eks. privat browsing) - ignorer
   }
 }
+
+// "Start forfra" i en anden fane sletter den gemte formular - genindlæs, så denne fane ikke gemmer den gamle igen.
+window.addEventListener('storage', (event) => {
+  if (event.key === STATE_KEY && event.newValue === null) {
+    restoring = true;
+    location.reload();
+  }
+});
 
 function applyNodeStates(nodeStates) {
   document.querySelectorAll('.node-card').forEach((card, i) => {
@@ -412,20 +516,7 @@ async function restoreState() {
       renderNodeRows(count);
       applyNodeStates(nodes);
 
-      const s2 = state.step2 || {};
-      if (s2.proxmoxIp !== undefined) document.getElementById('proxmox-ip').value = s2.proxmoxIp;
-      if (s2.subnetPrefix !== undefined) document.getElementById('subnet-prefix').value = s2.subnetPrefix;
-      if (s2.startIp !== undefined) document.getElementById('start-ip').value = s2.startIp;
-      if (s2.sshKeys !== undefined) document.getElementById('ssh-keys').value = s2.sshKeys;
-      Object.entries(s2.vms || {}).forEach(([id, vm]) => {
-        const row = document.getElementById(`row-${id}`);
-        if (!row) return;
-        row.querySelector('.vm-toggle').checked = !!vm.active;
-        row.querySelector('.vm-node').value = vm.node;
-        row.querySelector('.vm-cores').value = vm.cores;
-        row.querySelector('.vm-ram').value = vm.ram;
-        row.querySelector('.vm-disk').value = vm.disk;
-      });
+      vmProvisioning.restoreState(state.step2);
     }
 
     // Intet gemt i denne browser: hent MAC-adresserne fra den aktive PXE-session på serveren.
@@ -1031,7 +1122,11 @@ document.getElementById('btn-start-pxe').addEventListener('click', async () => {
 // Slet al konfiguration og start forfra
 document.getElementById('btn-reset').addEventListener('click', async () => {
   const warning = 'ADVARSEL: Dette starter HELT forfra:\n\n'
-    + '- Al konfiguration slettes (MAC-adresser, hostnames, IP\'er, diskvalg, root password)\n'
+    + '- Al konfiguration slettes (MAC-adresser, hostnames, IP\'er, diskvalg, root password og genererede Terraform/Ansible-filer)\n'
+    + '- ALLE uploadede/hentede filer slettes (Proxmox-ISO, Ubuntu-ISO, discovery-image, cloud image) - du starter med at uploade ISO\'erne igen\n'
+    + '- Kørende cluster-/template-opsætning stoppes\n'
+    + '- Terraform-state slettes også. Reset sletter ikke VM’er i Proxmox; igangværende Terraform skal være færdig først.\n'
+    + '- Portalserverens SSH-nøglepar slettes også. Tag backup først, hvis adgangen til eksisterende VM’er skal bevares.\n'
     + '- PXE/DHCP stoppes, og ALLE igangværende installationer afbrydes\n'
     + '- Noder der allerede er ved at skrive Proxmox til disken, sletter det igen ved første opstart\n'
     + '- Alle noder venter derefter på en ny Discovery og rapporterer selv igen\n\n'
@@ -1053,54 +1148,150 @@ document.getElementById('btn-reset').addEventListener('click', async () => {
   location.reload();
 });
 
-// Step 2 Submit
-document.getElementById('submit-btn').addEventListener('click', async () => {
-  const proxmoxIp = document.getElementById('proxmox-ip').value;
-  const prefix = document.getElementById('subnet-prefix').value;
-  const startIp = parseInt(document.getElementById('start-ip').value) || 101;
-  const rawSshKeys = document.getElementById('ssh-keys').value;
+// --- Step 2: Golden image (VM-template) ---
+const TEMPLATE_STEPS = [
+  ['Henter cloud image', 20],
+  ['Opretter VM', 35],
+  ['Importerer cloud image', 50],
+  ['Tilføjer cloud-init', 80],
+  ['Konverterer', 90],
+];
+let templateLocationsPromise = null;
+let templateBuildPending = false;
+let templateRefreshVersion = 0;
+let templateAppliedVersion = 0;
 
-  const sshKeysList = rawSshKeys.split('\n').map(k => k.trim()).filter(k => k.length > 0);
+function selectedTemplateLocation() {
+  const value = document.getElementById('tpl-location').value;
+  return value ? JSON.parse(value) : null;
+}
 
-  if (!proxmoxIp) {
-    alert('Angiv venligst IP-adressen på din Proxmox host!');
+async function refreshTemplate() {
+  const version = ++templateRefreshVersion;
+  let data;
+  try {
+    const res = await fetch('/api/template/status');
+    data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Kunne ikke hente template-status.');
+  } catch (error) {
+    if (version < templateAppliedVersion) return;
+    templateAppliedVersion = version;
+    const button = document.getElementById('btn-build-template');
+    button.disabled = true;
+    button.style.opacity = '0.5';
+    button.style.cursor = 'not-allowed';
+    document.getElementById('tpl-location').disabled = true;
+    document.getElementById('tpl-reason').textContent = `Kunne ikke hente template-status: ${error.message}`;
     return;
   }
+  if (version < templateAppliedVersion) return;
+  templateAppliedVersion = version;
+  const tpl = data.template || {};
+  const plan = data.plan || {};
+  const running = tpl.status === 'running';
+  const done = tpl.status === 'done';
+  const location = document.getElementById('tpl-location');
+  let locationError = '';
+  if (done || running) {
+    templateLocationsPromise = null;
+    const target = { node: tpl.node || plan.node, storage: tpl.storage || plan.storage };
+    location.replaceChildren(new Option(`${target.node} / ${target.storage}`, JSON.stringify(target)));
+  } else if (data.ready && activeStep === 2) {
+    try {
+      if (!templateLocationsPromise) {
+        templateLocationsPromise = fetch('/api/template/locations').then(async res => {
+          const result = await res.json();
+          if (!res.ok) throw new Error(result.detail || 'Kunne ikke hente storage-placeringer.');
+          if (!result.locations.length) throw new Error('Ingen aktiv storage til VM-diske på noderne.');
+          return result.locations;
+        });
+      }
+      const locations = await templateLocationsPromise;
+      if (version < templateAppliedVersion) return;
+      const previous = location.value;
+      const options = locations.map(target => new Option(
+        `${target.node} / ${target.storage}${target.shared ? ' (delt)' : ' (lokal)'}`,
+        JSON.stringify({ node: target.node, storage: target.storage })
+      ));
+      location.replaceChildren(...options);
+      const preferred = JSON.stringify({ node: tpl.node || plan.node, storage: tpl.storage || plan.storage });
+      location.value = options.some(o => o.value === previous) ? previous
+        : options.some(o => o.value === preferred) ? preferred : options[0].value;
+    } catch (error) {
+      if (version < templateAppliedVersion) return;
+      templateLocationsPromise = null;
+      locationError = error.message;
+      location.replaceChildren(new Option('Kunne ikke hente storage-placeringer', ''));
+    }
+  } else if (!data.ready) {
+    templateLocationsPromise = null;
+    location.replaceChildren(new Option('Venter på installationen', ''));
+  }
+  location.disabled = !data.ready || running || done || templateBuildPending || !location.value || !!locationError;
+  const target = selectedTemplateLocation() || plan;
 
-  const selectedVMs = [];
-  document.querySelectorAll('.vm-toggle:checked').forEach(cb => {
-    const row = cb.closest('tr');
-    selectedVMs.push({
-      key: cb.getAttribute('data-id'),
-      name: row.querySelector('.vm-name').value,
-      node: row.querySelector('.vm-node').value,
-      cores: parseInt(row.querySelector('.vm-cores').value),
-      sockets: 1,
-      memory: parseInt(row.querySelector('.vm-ram').value),
-      disk: parseInt(row.querySelector('.vm-disk').value)
+  document.getElementById('tpl-plan').innerHTML = done
+    ? `✅ <b>${tpl.name}</b> (VM ${tpl.vmid}) på ${tpl.node}${tpl.storage ? ' / ' + tpl.storage : ''} - VM'er nedenfor klones fra den.`
+    : plan.name
+      ? `Bygges som <b>${plan.name}</b> (VM ${plan.vmid} eller næste ledige) på ${target.node || '?'}, disk på ${target.storage || '?'}, netværk ${plan.bridge}.`
+      : 'Ubuntu-versionen er ukendt - upload Ubuntu live ISO\'en under "Setup / ISO-filer".';
+
+  const button = document.getElementById('btn-build-template');
+  button.disabled = !data.ready || running || done || templateBuildPending || !location.value || !!locationError;
+  button.style.opacity = button.disabled ? '0.5' : '1';
+  button.style.cursor = button.disabled ? 'not-allowed' : 'pointer';
+  button.textContent = tpl.status === 'error' ? 'Prøv igen' : 'Byg template';
+  document.getElementById('tpl-reason').textContent = locationError || (!data.ready && !done ? data.reason : '');
+
+  const box = document.getElementById('tpl-progress');
+  box.style.display = tpl.status ? 'block' : 'none';
+  if (!tpl.status) return;
+  const log = tpl.log || [];
+  let percent = 100;
+  if (running) {
+    percent = 10;
+    TEMPLATE_STEPS.forEach(([word, p]) => { if (log.some(l => l.includes(word))) percent = p; });
+  }
+  const bar = document.getElementById('tpl-bar');
+  bar.style.width = `${percent}%`;
+  bar.style.backgroundColor = tpl.status === 'error' ? '#dc3545' : done ? '#28a745' : '#007bff';
+  bar.style.backgroundImage = running ? STRIPES : 'none';
+  bar.style.animation = running ? 'node-progress-stripes 1s linear infinite' : 'none';
+  const text = document.getElementById('tpl-text');
+  text.textContent = `${percent}% - ${tpl.message || ''}`;
+  text.style.color = tpl.status === 'error' ? '#dc3545' : '#444';
+  document.getElementById('tpl-log').textContent = log.join('\n');
+}
+
+document.getElementById('btn-build-template').addEventListener('click', async () => {
+  const button = document.getElementById('btn-build-template');
+  if (button.disabled || templateBuildPending) return;
+  const target = selectedTemplateLocation();
+  if (!target) return;
+  templateBuildPending = true;
+  templateAppliedVersion = ++templateRefreshVersion;
+  button.disabled = true;
+  button.style.opacity = '0.5';
+  button.style.cursor = 'not-allowed';
+  document.getElementById('tpl-location').disabled = true;
+  try {
+    const res = await fetch('/api/template/build', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(target),
     });
-  });
-
-  if (selectedVMs.length === 0) {
-    alert('Vælg venligst mindst én VM!');
-    return;
-  }
-
-  const res = await fetch('/api/generate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      proxmox_api_ip: proxmoxIp,
-      subnet_prefix: prefix,
-      start_ip: startIp,
-      ssh_keys: sshKeysList,
-      vms: selectedVMs
-    })
-  });
-
-  if (res.ok) {
-    alert(`Konfiguration oprettet for ${selectedVMs.length} VM('er)!`);
-  } else {
-    alert('Der opstod en fejl.');
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.detail || 'Kunne ikke starte bygningen af templaten.');
+    }
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    templateBuildPending = false;
+    refreshTemplate();
   }
 });
+document.getElementById('tpl-location').addEventListener('change', refreshTemplate);
+document.getElementById('btn-step2').addEventListener('click', () => setTimeout(refreshTemplate, 0));
+setInterval(refreshTemplate, 3000);
+refreshTemplate();

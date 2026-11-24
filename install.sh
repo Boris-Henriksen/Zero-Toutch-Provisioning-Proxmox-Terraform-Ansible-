@@ -39,10 +39,14 @@ apt-get install -y \
     dnsmasq \
     ipxe \
     nginx \
+    openssh-client \
     curl \
     ca-certificates \
     xorriso \
     file
+
+echo "==> Installerer Terraform CLI..."
+bash "$REPO_DIR/scripts/install-terraform.sh"
 
 echo "==>     Installerer proxmox-auto-install-assistant (bygger Proxmox PXE-installer med svarfil-URL)..."
 if ! command -v proxmox-auto-install-assistant >/dev/null; then
@@ -87,7 +91,7 @@ find "$FRONTEND_DEPLOY_DIR" -type d -exec chmod 0755 {} +
 find "$FRONTEND_DEPLOY_DIR" -type f -exec chmod 0644 {} +
 
 echo "==> [4/8] Opretter storage-mapper og PXE-boot filer..."
-mkdir -p "$STORAGE_DIR/isos/proxmox" "$STORAGE_DIR/isos/ubuntu" "$STORAGE_DIR/extracted" "$STORAGE_DIR/discovery" "$STORAGE_DIR/tftpboot"
+mkdir -p "$STORAGE_DIR/isos/proxmox" "$STORAGE_DIR/isos/ubuntu" "$STORAGE_DIR/cloudimg" "$STORAGE_DIR/extracted" "$STORAGE_DIR/discovery" "$STORAGE_DIR/tftpboot"
 
 # Fuld ipxe.efi (egne NIC-drivere): snponly.efi deler netkortet med firmwarens
 # netværksstack og modtager på nogle maskiner aldrig DHCP-svar ("Configuring net0").

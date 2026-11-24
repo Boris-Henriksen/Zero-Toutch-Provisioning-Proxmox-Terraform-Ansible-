@@ -33,6 +33,59 @@ function formatBytes(bytes) {
   return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${Math.round(bytes / 1e6)} MB`;
 }
 
+function progressMarkup(cls) {
+  return `<div class="${cls}" style="display: none; margin-top: 0.9rem;">
+            <div style="height: 16px; background: #fff; border: 1px solid #cfd8e3; border-radius: 8px; overflow: hidden;">
+              <div class="setup-bar" style="height: 100%; width: 0%; transition: width 0.6s ease; background-size: 16px 16px;"></div>
+            </div>
+            <div class="setup-text" style="font-size: 12px; color: #444; margin-top: 3px;"></div>
+          </div>`;
+}
+
+// Tegner en progress bar for et upload/download-job (eller en lokal fejl) i en progress-blok.
+function paintProgress(box, job, errorText) {
+  const bar = box.querySelector('.setup-bar');
+  const text = box.querySelector('.setup-text');
+  if (errorText) {
+    box.style.display = 'block';
+    bar.style.width = '100%';
+    bar.style.backgroundColor = '#dc3545';
+    bar.style.backgroundImage = 'none';
+    bar.style.animation = 'none';
+    text.textContent = errorText;
+    text.style.color = '#dc3545';
+    return;
+  }
+  if (!job) {
+    box.style.display = 'none';
+    return;
+  }
+  const busy = !['done', 'error'].includes(job.stage);
+  box.style.display = 'block';
+  text.style.color = job.stage === 'error' ? '#dc3545' : '#444';
+  let percent = 100;
+  let label;
+  if ((job.stage === 'uploading' || job.stage === 'downloading') && job.total) {
+    percent = (100 * job.done) / job.total;
+    label = `${STAGE_TEXT[job.stage]} ${escapeHtml(job.filename)}: ${formatBytes(job.done)} / ${formatBytes(job.total)}`;
+    if (job.rate > 0) {
+      const eta = Math.round((job.total - job.done) / job.rate);
+      label += ` (${(job.rate / 1e6).toFixed(1)} MB/s, ca. ${Math.floor(eta / 60)}:${String(eta % 60).padStart(2, '0')} tilbage)`;
+    }
+    label = `${Math.round(percent)}% - ${label}`;
+  } else if (job.stage === 'verifying' || job.stage === 'preparing') {
+    label = escapeHtml(job.message || STAGE_TEXT[job.stage]);
+  } else {
+    label = escapeHtml(job.message || job.stage);
+  }
+  const striped = busy && !(job.total && (job.stage === 'uploading' || job.stage === 'downloading'));
+  bar.style.width = `${Math.min(100, percent)}%`;
+  bar.style.backgroundColor = job.stage === 'error' ? '#dc3545' : job.stage === 'done' ? '#28a745' : '#007bff';
+  bar.style.backgroundImage = striped ? STRIPES : 'none';
+  bar.style.animation = striped ? 'node-progress-stripes 1s linear infinite' : 'none';
+  text.innerHTML = label;
+}
+
 export function initSetup({ onShowPortal }) {
   const page = document.getElementById('setup-page');
   const portal = document.getElementById('portal-page');
@@ -60,12 +113,14 @@ export function initSetup({ onShowPortal }) {
             <input type="url" class="setup-url" placeholder="${card.placeholder}" style="flex-grow: 1; padding: 6px;">
             <button class="setup-download" style="padding: 6px 14px; cursor: pointer;">Hent</button>
           </div>
-          <div class="setup-progress" style="display: none; margin-top: 0.9rem;">
-            <div style="height: 16px; background: #fff; border: 1px solid #cfd8e3; border-radius: 8px; overflow: hidden;">
-              <div class="setup-bar" style="height: 100%; width: 0%; transition: width 0.6s ease; background-size: 16px 16px;"></div>
-            </div>
-            <div class="setup-text" style="font-size: 12px; color: #444; margin-top: 3px;"></div>
-          </div>
+          ${progressMarkup('setup-progress')}
+          ${card.kind === 'ubuntu' ? `
+          <div class="setup-cloudimg" style="display: none; margin-top: 1rem; padding-top: 0.8rem; border-top: 1px dashed #ccc;">
+            <div style="font-size: 13px;"><b>Ubuntu cloud image</b> <span style="color: #666;">(golden image til VM-templaten i Step 2 - hentes automatisk i samme version)</span></div>
+            <div class="setup-cloudimg-current" style="font-size: 13px; margin-top: 4px;"></div>
+            ${progressMarkup('setup-cloudimg-progress')}
+            <button class="setup-cloudimg-retry" style="display: none; margin-top: 6px; padding: 4px 10px; cursor: pointer;">Prøv at hente igen</button>
+          </div>` : ''}
         </div>`).join('')}
       <div style="display: flex; gap: 12px; align-items: center;">
         <button id="setup-continue" style="padding: 10px 20px; background: #28a745; color: white; border: none; cursor: pointer; font-weight: bold;">
@@ -104,53 +159,33 @@ export function initSetup({ onShowPortal }) {
     currentEl.style.color = ok ? '#155724' : '#856404';
 
     const job = status.jobs.find(j => j.kind === card.kind);
-    const box = el.querySelector('.setup-progress');
-    const bar = el.querySelector('.setup-bar');
-    const text = el.querySelector('.setup-text');
     const busy = job && !['done', 'error'].includes(job.stage);
     el.querySelectorAll('.setup-download, .setup-url, .setup-file').forEach(i => { i.disabled = busy; });
     el.querySelector('.setup-drop').style.opacity = busy ? '0.5' : '1';
+    paintProgress(el.querySelector('.setup-progress'), job, localError[card.kind]);
 
-    if (localError[card.kind]) {
-      box.style.display = 'block';
-      bar.style.width = '100%';
-      bar.style.backgroundColor = '#dc3545';
-      bar.style.backgroundImage = 'none';
-      text.textContent = localError[card.kind];
-      text.style.color = '#dc3545';
-      return;
-    }
-    if (!job) {
-      box.style.display = 'none';
-      return;
-    }
-    box.style.display = 'block';
-    text.style.color = job.stage === 'error' ? '#dc3545' : '#444';
-    let percent = 100;
-    let label;
-    if (job.stage === 'uploading' || job.stage === 'downloading') {
-      percent = job.total ? (100 * job.done) / job.total : 0;
-      label = `${STAGE_TEXT[job.stage]} ${escapeHtml(job.filename)}: ${formatBytes(job.done)}${job.total ? ' / ' + formatBytes(job.total) : ''}`;
-      if (job.rate > 0) {
-        label += ` (${(job.rate / 1e6).toFixed(1)} MB/s`;
-        if (job.total) {
-          const eta = Math.round((job.total - job.done) / job.rate);
-          label += `, ca. ${Math.floor(eta / 60)}:${String(eta % 60).padStart(2, '0')} tilbage`;
-        }
-        label += ')';
-      }
-      label = `${Math.round(percent)}% - ${label}`;
-    } else if (job.stage === 'verifying' || job.stage === 'preparing') {
-      label = STAGE_TEXT[job.stage];
+    if (card.kind === 'ubuntu') renderCloudImage(el, status);
+  }
+
+  function renderCloudImage(el, status) {
+    const box = el.querySelector('.setup-cloudimg');
+    box.style.display = status.discovery_ready ? 'block' : 'none';
+    if (!status.discovery_ready) return;
+    const job = status.jobs.find(j => j.kind === 'cloudimg');
+    const current = el.querySelector('.setup-cloudimg-current');
+    if (status.cloud_image) {
+      current.innerHTML = `✅ ${escapeHtml(status.cloud_image)}`;
+      current.style.color = '#155724';
+    } else if (!status.ubuntu_version) {
+      current.textContent = '⚠ Ubuntu-versionen kunne ikke findes ud fra ISO\'en.';
+      current.style.color = '#856404';
     } else {
-      label = job.message || job.stage;
+      current.textContent = `Ubuntu ${status.ubuntu_version}: ${status.cloud_image_expected}`;
+      current.style.color = '#555';
     }
-    const striped = job.stage === 'verifying' || job.stage === 'preparing' || (!job.total && busy);
-    bar.style.width = `${Math.min(100, percent)}%`;
-    bar.style.backgroundColor = job.stage === 'error' ? '#dc3545' : job.stage === 'done' ? '#28a745' : '#007bff';
-    bar.style.backgroundImage = striped ? STRIPES : 'none';
-    bar.style.animation = striped ? 'node-progress-stripes 1s linear infinite' : 'none';
-    text.innerHTML = label;
+    // Et færdigt job vises ikke igen når filen allerede er på plads.
+    paintProgress(el.querySelector('.setup-cloudimg-progress'), status.cloud_image && job?.stage === 'done' ? null : job);
+    el.querySelector('.setup-cloudimg-retry').style.display = !status.cloud_image && job?.stage === 'error' ? 'inline-block' : 'none';
   }
 
   async function refresh() {
@@ -243,6 +278,10 @@ export function initSetup({ onShowPortal }) {
     });
   });
 
+  page.querySelector('.setup-cloudimg-retry').addEventListener('click', async () => {
+    await fetch('/api/setup/cloudimg', { method: 'POST' });
+    refresh();
+  });
   document.getElementById('setup-continue').addEventListener('click', () => show(false));
   // En upload i gang må ikke afbrydes ved et uheld.
   window.addEventListener('beforeunload', (e) => {

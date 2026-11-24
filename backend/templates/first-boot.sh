@@ -132,12 +132,44 @@ apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
     || fail "apt full-upgrade fejlede"
 
 INSTALL_CEPH=false
+WIPE_SERIALS=""
 for mac in $MACS; do
     config=$(curl -fsS "$PORTAL_URL/api/baremetal/first-boot-config/$mac" 2>/dev/null) || continue
     if echo "$config" | grep -q '"install_ceph": *true'; then
         INSTALL_CEPH=true
     fi
+    WIPE_SERIALS=$(echo "$config" | python3 -c 'import json, sys; print(" ".join(json.load(sys.stdin).get("wipe_serials", [])))' 2>/dev/null)
     break
+done
+
+# De valgte Ceph-diske slettes helt (også LVM fra gamle OSD'er), så cluster-opsætningen
+# laver nye OSD'er i stedet for at tro at diskene allerede er i brug. Findes via serienummer.
+ROOT_DISK=$(lsblk -nso NAME,TYPE "$(findmnt -no SOURCE /)" 2>/dev/null | awk '$2 == "disk" {print $1}' | head -n 1)
+for serial in $WIPE_SERIALS; do
+    dev=$(lsblk -dno NAME,SERIAL | awk -v s="$serial" '$2 == s {print $1}' | head -n 1)
+    if [[ -z "$dev" ]]; then
+        echo "Advarsel: Ceph-disk med serienr. $serial blev ikke fundet"
+        continue
+    fi
+    if [[ "$dev" == "$ROOT_DISK" ]]; then
+        fail "Ceph-disken /dev/$dev er systemdisken - sletter ikke"
+    fi
+    echo "==> Sletter Ceph-disk /dev/$dev (serienr. $serial)"
+    for vg in $(pvs --noheadings -o vg_name "/dev/$dev" "/dev/$dev"* 2>/dev/null | sort -u); do
+        vgchange -an "$vg" >/dev/null 2>&1
+        vgremove -ff -y "$vg" >/dev/null 2>&1
+    done
+    lsblk -lnpo NAME,TYPE "/dev/$dev" | awk '$2 == "part" {print $1}' | while read -r part; do
+        pvremove -ff -y "$part" >/dev/null 2>&1
+        wipefs -af "$part" >/dev/null 2>&1
+    done
+    pvremove -ff -y "/dev/$dev" >/dev/null 2>&1
+    wipefs -af "/dev/$dev" >/dev/null 2>&1
+    dd if=/dev/zero of="/dev/$dev" bs=1M count=100 conv=fsync status=none 2>/dev/null
+    sectors=$(blockdev --getsz "/dev/$dev" 2>/dev/null || echo 0)
+    if [[ "$sectors" -gt 65536 ]]; then
+        dd if=/dev/zero of="/dev/$dev" bs=512 seek=$((sectors - 32768)) count=32768 conv=fsync status=none 2>/dev/null
+    fi
 done
 
 if [[ "$INSTALL_CEPH" == true ]]; then
