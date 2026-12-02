@@ -142,9 +142,28 @@ class RenderingTests(unittest.TestCase):
         self.assertEqual(options["nodes"][1]["bridges"], ["custom-bridge"])
         self.assertEqual(options["nodes"][1]["storages"], [{"name": "custom-pool", "shared": True}])
 
+    def test_only_cloudinit_drives_without_a_vm_are_removed_before_apply(self):
+        api = Mock()
+        def get(path, params=None):
+            if path == "/cluster/resources":
+                return [{"vmid": 101}, {"vmid": 9100}]
+            return [{"volid": "shared-data:vm-101-cloudinit"}, {"volid": "shared-data:vm-106-cloudinit"},
+                    {"volid": "shared-data:vm-107-disk-0"}, {"volid": "shared-data:base-9100-disk-0"}]
+        api.get.side_effect = get
+        api.delete.return_value = "UPID:hv-a:1"
+        vms = [service("a"), service("b")]
+        with patch.object(runner, "ProxmoxAPI", return_value=api):
+            removed = runner.remove_orphan_cloudinit_drives(session_fixture(), "password", vms, Mock())
+        self.assertEqual(removed, ["shared-data:vm-106-cloudinit"])
+        api.delete.assert_called_once_with("/nodes/hv-a/storage/shared-data/content/shared-data:vm-106-cloudinit")
+        api.wait_task.assert_called_once_with("hv-a", "UPID:hv-a:1")
+
 
 class FakeManager(runner.TerraformManager):
     def validate_vm_names(self, data, session, password, previous):
+        pass
+
+    def remove_orphans(self, state, password):
         pass
 
     def command(self, state, password, *args, log_output=True):

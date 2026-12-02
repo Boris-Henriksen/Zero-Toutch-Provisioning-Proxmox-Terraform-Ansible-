@@ -204,6 +204,37 @@ def render_files(data, session, options, templates, portal_public_key=""):
     return files, services
 
 
+def remove_orphan_cloudinit_drives(session, password, vms, log):
+    """Sletter cloud-init-drev uden VM på de storages, planen bruger.
+
+    En klon der fejler (f.eks. på en storage-lås) kan efterlade vm-<id>-cloudinit. Proxmox
+    genbruger derefter VM-id'et, og næste klon fejler med "rbd create ... File exists".
+    Drevet genereres altid af Proxmox, så kun disse slettes - aldrig datadiske.
+    """
+    ips = {node["hostname"]: node["ip"] for node in session["nodes"]}
+    apis, checked, removed = {}, set(), []
+    for vm in vms:
+        node, storage = vm["node"], vm["storage"]
+        if (node, storage) in checked or node not in ips:
+            continue
+        checked.add((node, storage))
+        if node not in apis:
+            apis[node] = ProxmoxAPI(ips[node], password)
+            apis[node].login()
+        api = apis[node]
+        existing = {int(r["vmid"]) for r in api.get("/cluster/resources", {"type": "vm"}) or []}
+        for volume in api.get(f"/nodes/{node}/storage/{storage}/content", {"content": "images"}) or []:
+            match = re.search(r":(?:.*/)?vm-(\d+)-cloudinit(?:\.\w+)?$", volume.get("volid", ""))
+            if not match or int(match[1]) in existing or volume["volid"] in removed:
+                continue
+            log(f"Sletter efterladt cloud-init-drev uden VM: {volume['volid']}")
+            task = api.delete(f"/nodes/{node}/storage/{storage}/content/{volume['volid']}")
+            if isinstance(task, str) and task.startswith("UPID:"):
+                api.wait_task(node, task)
+            removed.append(volume["volid"])
+    return removed
+
+
 def summarize_plan(plan):
     changes = []
     for resource in plan.get("resource_changes", []):
@@ -552,9 +583,17 @@ class TerraformManager:
             self.thread = threading.Thread(target=self.apply, args=(state, password), daemon=True)
             self.thread.start()
 
+    def remove_orphans(self, state, password):
+        try:
+            remove_orphan_cloudinit_drives(self.load_session(), password, state["vms"],
+                                           lambda line: self.update(state["revision"], log=line))
+        except (ProxmoxError, OSError, ValueError, KeyError) as error:
+            self.update(state["revision"], log=f"Kunne ikke rydde efterladte cloud-init-drev op: {error}")
+
     def apply(self, state, password):
         try:
             self.verify_files(state)
+            self.remove_orphans(state, password)
             parallelism = MAX_PARALLEL_CHANGES if state.get("input", {}).get("parallel", False) else 1
             self.command(state, password, "apply", "-json", "-input=false", "-no-color", "-lock-timeout=60s",
                          f"-parallelism={parallelism}", "approved.tfplan")

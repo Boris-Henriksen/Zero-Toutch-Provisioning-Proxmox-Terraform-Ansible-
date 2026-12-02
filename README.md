@@ -144,7 +144,10 @@ gemmes separat i `secrets.json` med mode 0600.
    netværk og storage. Grænsen findes, fordi Proxmox kun opretter én disk ad gangen på en delt
    storage (cluster-lås), så mange samtidige kloner på Ceph fejler med
    `cfs-lock 'storage-...' error: got lock request timeout`. Nye kloner prøves desuden op til
-   3 gange af Proxmox (`clone.retries`). Valget gemmes i planen, så en ændring kræver en ny plan.
+   3 gange af Proxmox (`clone.retries`). Før hver udførelse sletter portalen efterladte
+   cloud-init-drev (`vm-<id>-cloudinit`) uden tilhørende VM på de valgte storages; en fejlet klon
+   kan efterlade dem, så næste klon med samme VM-id fejler med `rbd create ... File exists`.
+   Datadiske uden VM slettes ikke. Valget gemmes i planen, så en ændring kræver en ny plan.
    Terraform-kørsler har stadig en timeout på 30 minutter, også når parallel udførelse er valgt.
 3. **Generér Terraform-kode og plan** viser `main.tf` samt `vm-<VM-navn>.tf` for hver markeret
    service. Backend kører `terraform init`, `validate` og `plan` i baggrunden. Intet ændres i
