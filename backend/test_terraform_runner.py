@@ -254,7 +254,7 @@ class ApprovalTests(unittest.TestCase):
             with self.assertRaisesRegex(runner.TerraformError, "Terraform-state"):
                 self.manager.managed_vm_ids(state)
 
-    def test_parallel_apply_uses_all_planned_changes_including_deletions(self):
+    def test_parallel_apply_is_capped_to_avoid_storage_lock_timeouts(self):
         data = configuration([])
         data.parallel = True
         self.manager.planned_changes = [{
@@ -266,7 +266,7 @@ class ApprovalTests(unittest.TestCase):
         self.manager.approve(runner.ApprovalInput(revision=state["revision"], confirm_deletions=True))
         self.manager.thread.join(timeout=5)
         self.assertEqual(self.manager.status()["status"], "done")
-        self.assertIn("-parallelism=12", next(args for args in self.manager.calls if args[0] == "apply"))
+        self.assertIn("-parallelism=3", next(args for args in self.manager.calls if args[0] == "apply"))
 
     def test_older_plan_without_parallel_setting_remains_serial(self):
         state = self.generate()

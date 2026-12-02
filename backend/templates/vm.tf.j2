@@ -14,6 +14,12 @@ resource "proxmox_virtual_environment_vm" "{{ vm.key }}" {
     node_name    = {{ template.node | hcl }}
     datastore_id = {{ vm.storage | hcl }}
     full         = true
+    retries      = 3
+  }
+
+  lifecycle {
+    # retries er ForceNew i provideren; ignoreres så eksisterende VM'er ikke genskabes.
+    ignore_changes = [clone[0].retries]
   }
 
   cpu {

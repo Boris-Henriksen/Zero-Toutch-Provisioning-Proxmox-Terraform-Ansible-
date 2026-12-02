@@ -25,6 +25,9 @@ PROVIDER_VERSION = "0.122.0"
 BUSY_STATES = {"planning", "applying"}
 SERVICE_KEY = r"^[a-z][a-z0-9_-]{0,62}$"
 TERRAFORM_TIMEOUT = 1800
+# Proxmox serialiserer diskoprettelse på delt storage (Ceph) med én cluster-lås; for mange
+# samtidige kloner giver "cfs-lock ... got lock request timeout".
+MAX_PARALLEL_CHANGES = 3
 
 
 class TerraformError(Exception):
@@ -552,7 +555,7 @@ class TerraformManager:
     def apply(self, state, password):
         try:
             self.verify_files(state)
-            parallelism = max(1, len(state["changes"])) if state.get("input", {}).get("parallel", False) else 1
+            parallelism = MAX_PARALLEL_CHANGES if state.get("input", {}).get("parallel", False) else 1
             self.command(state, password, "apply", "-json", "-input=false", "-no-color", "-lock-timeout=60s",
                          f"-parallelism={parallelism}", "approved.tfplan")
             outputs = json.loads(self.command(state, password, "output", "-json", log_output=False))
