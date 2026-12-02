@@ -266,7 +266,7 @@ class ApprovalTests(unittest.TestCase):
         self.manager.approve(runner.ApprovalInput(revision=state["revision"], confirm_deletions=True))
         self.manager.thread.join(timeout=5)
         self.assertEqual(self.manager.status()["status"], "done")
-        self.assertIn("-parallelism=3", next(args for args in self.manager.calls if args[0] == "apply"))
+        self.assertIn("-parallelism=4", next(args for args in self.manager.calls if args[0] == "apply"))
 
     def test_older_plan_without_parallel_setting_remains_serial(self):
         state = self.generate()

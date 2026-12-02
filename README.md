@@ -140,7 +140,7 @@ gemmes separat i `secrets.json` med mode 0600.
    en node vælges. Valgene bevares, hvis de findes på målnoden; ellers vælges nodens første
    mulighed. Ingen VM'er ændres før plan og godkendelse.
    Som standard udføres VM-ændringer én ad gangen. Med **Udfør VM-ændringer parallelt**
-   udfører Terraform op til 3 uafhængige ændringer samtidigt, også sletninger; det kan belaste
+   udfører Terraform op til 4 uafhængige ændringer samtidigt, også sletninger; det kan belaste
    netværk og storage. Grænsen findes, fordi Proxmox kun opretter én disk ad gangen på en delt
    storage (cluster-lås), så mange samtidige kloner på Ceph fejler med
    `cfs-lock 'storage-...' error: got lock request timeout`. Nye kloner prøves desuden op til
@@ -168,7 +168,7 @@ Der bruges `bpg/proxmox` (fast version i `backend/terraform_runner.py`), som und
 og fuld kloning mellem noder. Provider-login gives via miljøvariabler fra det gemte Step 1-login;
 root-password skrives ikke i Terraform-filer, preview eller kommandolinjer.
 Filer, plan og state gemmes i en privat mappe under `storage/terraform/<id>/` og skal bevares
-mellem kørsler. Samtidige Terraform-kørsler/reset afvises. Kloner oprettes sekventielt, eller op til 3 ad gangen
+mellem kørsler. Samtidige Terraform-kørsler/reset afvises. Kloner oprettes sekventielt, eller op til 4 ad gangen
 med parallel udførelse.
 
 Portalens private SSH-nøgle ligger i `storage/terraform/ssh/id_ed25519` (mode 0600,

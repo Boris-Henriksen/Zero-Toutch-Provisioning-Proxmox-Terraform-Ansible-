@@ -27,7 +27,7 @@ SERVICE_KEY = r"^[a-z][a-z0-9_-]{0,62}$"
 TERRAFORM_TIMEOUT = 1800
 # Proxmox serialiserer diskoprettelse på delt storage (Ceph) med én cluster-lås; for mange
 # samtidige kloner giver "cfs-lock ... got lock request timeout".
-MAX_PARALLEL_CHANGES = 3
+MAX_PARALLEL_CHANGES = 4
 
 
 class TerraformError(Exception):

@@ -234,10 +234,10 @@ document.querySelector('#app').innerHTML = `
       <fieldset id="tf-config" disabled style="border: 0; padding: 0;">
       <div style="margin: 1rem 0;">
         <label class="tf-switch-label"><input id="tf-parallel" class="tf-switch" type="checkbox" role="switch" aria-describedby="tf-parallel-description">
-          Udfør VM-ændringer parallelt (op til 3 ad gangen)</label>
+          Udfør VM-ændringer parallelt (op til 4 ad gangen)</label>
         <p id="tf-parallel-description" style="font-size: 13px;">
           Slået fra: én VM ad gangen - kan tage længere tid, men belaster netværk og storage mindre.
-          Slået til: op til 3 uafhængige VM-ændringer udføres samtidig - hurtigere, men belaster
+          Slået til: op til 4 uafhængige VM-ændringer udføres samtidig - hurtigere, men belaster
           netværk og storage mere. Flere ad gangen giver lås-timeouts på delt storage (Ceph).
           Valget gælder også sletninger.
         </p>
